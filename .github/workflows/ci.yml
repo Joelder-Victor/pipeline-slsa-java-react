@@ -108,10 +108,10 @@ on:
         type: string
         default: "Joelder-Victor/pipeline-slsa-java-react"
       templates_ref:
-        description: "Tag/ref fixa do repositório de templates (ex.: v1.0.0)"
+        description: "Tag/ref fixa do repositório de templates (ex.: v1.1.0)"
         required: false
         type: string
-        default: "v1.0.0"
+        default: "v1.1.0"
 
     secrets:
       REGISTRY_USERNAME:

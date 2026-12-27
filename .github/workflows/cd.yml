@@ -1,4 +1,4 @@
-name: SLSA CD (Verify + Helm Deploy)
+name: SLSA CD (Verify + Azure Container Apps / Render)
 
 on:
   workflow_call:
@@ -7,39 +7,48 @@ on:
         description: "Nome do GitHub Environment (onde ficam aprovações e secrets do ambiente)"
         required: true
         type: string
+      deploy_target:
+        description: "Destino do deploy: azure-container-apps ou render"
+        required: true
+        type: string
       image_ref:
         description: "Referência imutável da imagem (<registry>/<repo>@sha256:...)"
         required: true
         type: string
       container_registry:
-        description: "Registry OCI da imagem (ex.: ghcr.io, harbor.exemplo.com)"
+        description: "Registry OCI da imagem (ex.: ghcr.io, harbor.exemplo.com, meuacr.azurecr.io)"
         required: true
         type: string
-      release_name:
-        description: "Nome do release Helm"
-        required: true
-        type: string
-      namespace:
-        description: "Namespace do Kubernetes"
-        required: true
-        type: string
-      chart_path:
-        description: "Caminho do chart Helm no repositório da aplicação"
-        required: false
-        type: string
-        default: "deploy/chart"
-      values_file:
-        description: "Arquivo values do ambiente (ex.: deploy/values-dsv.yaml)"
+      # ---------------- Azure Container Apps ----------------
+      azure_resource_group:
+        description: "(azure-container-apps) Nome do Resource Group na Azure"
         required: false
         type: string
         default: ""
+      azure_container_app_name:
+        description: "(azure-container-apps) Nome do Azure Container App"
+        required: false
+        type: string
+        default: ""
+      # ---------------- Render ----------------
+      render_service_id:
+        description: "(render) ID do serviço Docker no Render (ex.: srv-xxxxxxxxxxxx)"
+        required: false
+        type: string
+        default: ""
+      render_wait_timeout_sec:
+        description: "(render) Tempo máximo (segundos) aguardando o deploy ficar live"
+        required: false
+        type: number
+        default: 300
+      # ---------------- Política SLSA ----------------
       allowed_source_ref_regex:
         description: "Regex das branches permitidas na proveniência SLSA (ex.: ^refs/heads/main$)"
         required: false
         type: string
         default: "^refs/heads/main$"
       trusted_builder_ref_regex:
-        description: "Regex das refs confiáveis do builder (ex.: ^v[0-9]+\\..*)"
+        description: "Regex das refs confiáveis do builder (ex.: ^(refs/tags/)?v[0-9]+\\..*)"
         required: false
         type: string
         default: "^(refs/tags/)?v[0-9]+\\..*"
@@ -48,11 +57,6 @@ on:
         required: false
         type: string
         default: "keyless"
-      helm_timeout:
-        description: "Timeout do helm upgrade --atomic"
-        required: false
-        type: string
-        default: "5m"
       templates_repository:
         description: "Repositório confiável dos workflows e scripts SLSA"
         required: false
@@ -62,39 +66,56 @@ on:
         description: "Tag/ref fixa do repositório de templates"
         required: false
         type: string
-        default: "v1.0.0"
+        default: "v1.1.0"
 
     secrets:
       REGISTRY_USERNAME:
-        description: "Usuário/robot somente leitura do registry (ex.: robot$cd-pull)"
+        description: "Usuário/robot somente leitura do registry (vazio + ghcr.io usa github.actor)"
         required: false
       REGISTRY_PASSWORD:
-        description: "Senha/token somente leitura do registry"
+        description: "Senha/token somente leitura do registry (vazio + ghcr.io usa GITHUB_TOKEN)"
         required: false
       COSIGN_PUBLIC_KEY:
-        description: "(cosignKey) Chave pública PEM para verificar a atestação (sem acesso ao Key Vault)"
+        description: "(cosignKey) Chave pública PEM para verificar a atestação"
         required: false
-      KUBECONFIG_B64:
-        description: "Kubeconfig em base64 (com ServiceAccount restrito ao namespace)"
-        required: true
+      AZURE_CLIENT_ID:
+        description: "(azure-container-apps) Client ID da identidade federada (OIDC)"
+        required: false
+      AZURE_TENANT_ID:
+        description: "(azure-container-apps) Tenant ID da Azure"
+        required: false
+      AZURE_SUBSCRIPTION_ID:
+        description: "(azure-container-apps) Subscription ID da Azure"
+        required: false
+      RENDER_API_KEY:
+        description: "(render) API Key do Render"
+        required: false
 
 permissions:
   contents: read
   packages: read
+  id-token: write
 
 jobs:
   deploy:
-    name: Deploy (${{ inputs.environment }})
+    name: Deploy ${{ inputs.environment }} (${{ inputs.deploy_target }})
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     steps:
-      - name: Checkout da aplicação (chart e values)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          persist-credentials: false
+      - name: Validar parâmetros de destino
+        env:
+          TARGET: ${{ inputs.deploy_target }}
+          IMAGE_REF: ${{ inputs.image_ref }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            azure-container-apps|render) ;;
+            *) echo "::error::deploy_target inválido '$TARGET'. Use 'azure-container-apps' ou 'render'."; exit 1 ;;
+          esac
+          [[ "$IMAGE_REF" =~ ^([^@[:space:]]+)@(sha256:[0-9a-f]{64})$ ]] \
+            || { echo "::error::image_ref deve ser imutável (<repo>@sha256:<64 hex>): $IMAGE_REF"; exit 1; }
 
-      - name: Checkout dos scripts confiáveis
+      - name: Checkout apenas dos scripts confiáveis
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.templates_repository }}
@@ -102,8 +123,8 @@ jobs:
           path: .slsa-templates
           persist-credentials: false
 
-      - name: Instalar Cosign e Helm (fixados por SHA-256)
-        run: bash .slsa-templates/scripts/install-tools.sh cosign helm
+      - name: Instalar Cosign (fixado por SHA-256)
+        run: bash .slsa-templates/scripts/install-tools.sh cosign
 
       - name: Login no registry (somente leitura)
         uses: docker/login-action@v3
@@ -139,33 +160,84 @@ jobs:
             --source-uri auto \
             --source-ref-regex "$ALLOWED_SRC_REF"
 
-      - name: Implantar no Kubernetes pelo digest (Helm --atomic)
+      # =======================================================================
+      # Destino 1: Azure Container Apps (OIDC + deploy pelo digest imutável)
+      # =======================================================================
+      - name: Login no Azure (OIDC)
+        if: inputs.deploy_target == 'azure-container-apps'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Implantar no Azure Container Apps pelo digest
+        if: inputs.deploy_target == 'azure-container-apps'
         env:
           IMAGE_REF: ${{ inputs.image_ref }}
-          RELEASE_NAME: ${{ inputs.release_name }}
-          NAMESPACE: ${{ inputs.namespace }}
-          CHART_PATH: ${{ inputs.chart_path }}
-          VALUES_FILE: ${{ inputs.values_file }}
-          HELM_TIMEOUT: ${{ inputs.helm_timeout }}
-          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          RG: ${{ inputs.azure_resource_group }}
+          APP_NAME: ${{ inputs.azure_container_app_name }}
         run: |
           set -euo pipefail
-          [[ "$IMAGE_REF" =~ ^([^@[:space:]]+)@(sha256:[0-9a-f]{64})$ ]] \
-            || { echo "::error::image_ref deve ser <repo>@sha256:<64 hex>"; exit 1; }
-          repo="${BASH_REMATCH[1]}"
-          digest="${BASH_REMATCH[2]}"
+          [ -n "$RG" ]       || { echo "::error::azure_resource_group é obrigatório"; exit 1; }
+          [ -n "$APP_NAME" ] || { echo "::error::azure_container_app_name é obrigatório"; exit 1; }
 
-          printf '%s' "$KUBECONFIG_B64" | base64 -d > "${RUNNER_TEMP}/kubeconfig"
-          chmod 600 "${RUNNER_TEMP}/kubeconfig"
-          export KUBECONFIG="${RUNNER_TEMP}/kubeconfig"
+          echo "Atualizando Azure Container App '$APP_NAME' (RG: $RG) para $IMAGE_REF..."
+          az containerapp update \
+            --name "$APP_NAME" \
+            --resource-group "$RG" \
+            --image "$IMAGE_REF"
 
-          extra_args=()
-          if [ -n "$VALUES_FILE" ]; then
-            extra_args+=(-f "$VALUES_FILE")
-          fi
+          fqdn="$(az containerapp show --name "$APP_NAME" --resource-group "$RG" --query 'properties.configuration.ingress.fqdn' -o tsv || true)"
+          rev="$(az containerapp show --name "$APP_NAME" --resource-group "$RG" --query 'properties.latestReadyRevisionName' -o tsv || true)"
+          echo "Revisão ativa: ${rev:-<não disponível>}"
+          [ -z "$fqdn" ] || echo "URL: https://${fqdn}"
 
-          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH" \
-            --namespace "$NAMESPACE" \
-            "${extra_args[@]}" \
-            --set "image.repository=${repo},image.digest=${digest}" \
-            --wait --atomic --timeout "$HELM_TIMEOUT" --history-max 10
+      # =======================================================================
+      # Destino 2: Render (API v1 + deploy pelo digest imutável)
+      # =======================================================================
+      - name: Implantar no Render pelo digest
+        if: inputs.deploy_target == 'render'
+        env:
+          IMAGE_REF: ${{ inputs.image_ref }}
+          SERVICE_ID: ${{ inputs.render_service_id }}
+          API_KEY: ${{ secrets.RENDER_API_KEY }}
+          TIMEOUT_SEC: ${{ inputs.render_wait_timeout_sec }}
+        run: |
+          set -euo pipefail
+          [ -n "$SERVICE_ID" ] || { echo "::error::render_service_id é obrigatório"; exit 1; }
+          [ -n "$API_KEY" ]    || { echo "::error::Secret RENDER_API_KEY ausente"; exit 1; }
+
+          echo "Disparando deploy no Render (service: $SERVICE_ID) com $IMAGE_REF..."
+          resp="$(curl -fsSL -X POST "https://api.render.com/v1/services/${SERVICE_ID}/deploys" \
+            -H "Authorization: Bearer ${API_KEY}" \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg img "$IMAGE_REF" '{imageUrl: $img}')")"
+
+          deploy_id="$(jq -r '.id // empty' <<<"$resp")"
+          [ -n "$deploy_id" ] || { echo "::error::Resposta inesperada da API do Render: $resp"; exit 1; }
+          echo "Deploy criado no Render: id=${deploy_id}"
+
+          deadline=$(( $(date +%s) + TIMEOUT_SEC ))
+          while true; do
+            status="$(curl -fsSL "https://api.render.com/v1/services/${SERVICE_ID}/deploys/${deploy_id}" \
+              -H "Authorization: Bearer ${API_KEY}" \
+              -H "Accept: application/json" | jq -r '.status // "unknown"')"
+            echo "Status do deploy ${deploy_id}: ${status}"
+            case "$status" in
+              live)
+                echo "Deploy concluído com sucesso no Render!"
+                break
+                ;;
+              build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
+                echo "::error::Deploy no Render falhou com status: ${status}"
+                exit 1
+                ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::Timeout (${TIMEOUT_SEC}s) aguardando deploy ${deploy_id} ficar live no Render"
+              exit 1
+            fi
+            sleep 10
+          done

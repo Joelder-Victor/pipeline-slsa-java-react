@@ -11,16 +11,9 @@ permissions:
 
 jobs:
   check:
-    name: Validar YAMLs, scripts e Helm chart
+    name: Validar YAMLs e scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Validar estrutura, YAMLs e sintaxe bash
         run: python3 tests/check-repo.py
-      - name: Instalar Helm e validar chart de exemplo
-        run: |
-          bash scripts/install-tools.sh helm
-          helm lint examples/deploy/chart \
-            --set image.repository=ghcr.io/exemplo/app \
-            --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
-            -f examples/deploy/values-dsv.yaml

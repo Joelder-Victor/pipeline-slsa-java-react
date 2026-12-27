@@ -1,4 +1,4 @@
-name: CI + CD (SLSA completo)
+name: CI + CD (SLSA – Render + Azure Container Apps)
 
 on:
   push:
@@ -13,82 +13,49 @@ permissions:
 
 jobs:
   ci:
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.0.0
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.1.0
     with:
-      language: java
-      language_version: "21"
+      language: java                  # ou react-ts
+      language_version: "21"          # ou "24" para react-ts
       container_build: true
       container_registry: ghcr.io
       container_repository: joelder-victor/finance-api
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.0.0
+      templates_ref: v1.1.0
     secrets: inherit
 
-  deploy-dsv:
+  # Exemplo: ambiente de desenvolvimento/homologação no Render (pelo digest verificado)
+  deploy-dsv-render:
     needs: [ci]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.0.0
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.0
     with:
-      environment: finance-api-dsv
+      environment: dsv
+      deploy_target: render
       image_ref: ${{ needs.ci.outputs.image_ref }}
       container_registry: ghcr.io
-      release_name: finance-api
-      namespace: dsv-finance-api
-      values_file: deploy/values-dsv.yaml
+      render_service_id: srv-xxxxxxxxxxxx
       allowed_source_ref_regex: "^refs/heads/(develop|main)$"
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.0.0
+      templates_ref: v1.1.0
     secrets: inherit
 
-  deploy-tst:
-    needs: [ci, deploy-dsv]
+  # Exemplo: produção no Azure Container Apps (aprovação no GitHub Environment 'prd')
+  deploy-prd-aca:
+    needs: [ci, deploy-dsv-render]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.0.0
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.0
     with:
-      environment: finance-api-tst
+      environment: prd
+      deploy_target: azure-container-apps
       image_ref: ${{ needs.ci.outputs.image_ref }}
       container_registry: ghcr.io
-      release_name: finance-api
-      namespace: tst-finance-api
-      values_file: deploy/values-tst.yaml
+      azure_resource_group: rg-personal-finance-prod
+      azure_container_app_name: finance-api
       allowed_source_ref_regex: "^refs/heads/main$"
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.0.0
-    secrets: inherit
-
-  deploy-hml:
-    needs: [ci, deploy-tst]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.0.0
-    with:
-      environment: finance-api-hml
-      image_ref: ${{ needs.ci.outputs.image_ref }}
-      container_registry: ghcr.io
-      release_name: finance-api
-      namespace: hml-finance-api
-      values_file: deploy/values-hml.yaml
-      allowed_source_ref_regex: "^refs/heads/main$"
-      signing_mode: keyless
-      templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.0.0
-    secrets: inherit
-
-  deploy-prd:
-    needs: [ci, deploy-hml]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.0.0
-    with:
-      environment: finance-api-prd
-      image_ref: ${{ needs.ci.outputs.image_ref }}
-      container_registry: ghcr.io
-      release_name: finance-api
-      namespace: finance-api
-      values_file: deploy/values-prd.yaml
-      allowed_source_ref_regex: "^refs/heads/main$"
-      signing_mode: keyless
-      templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.0.0
+      templates_ref: v1.1.0
     secrets: inherit

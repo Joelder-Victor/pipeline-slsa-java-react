@@ -1,6 +1,6 @@
 # Pipeline Padrão SLSA (GitHub Actions) – Java & TypeScript/React
 
-Workflows reutilizáveis (**Reusable Workflows**) do **GitHub Actions** com geração e verificação de proveniência **SLSA Provenance v1** (Build L3), focados exclusivamente em **Java** (Maven/Gradle) e **TypeScript/React** (npm/pnpm/yarn).
+Workflows reutilizáveis (**Reusable Workflows**) do **GitHub Actions** com geração e verificação de proveniência **SLSA Provenance v1** (Build L3), focados exclusivamente em **Java** (Maven/Gradle) e **TypeScript/React** (npm/pnpm/yarn), com deploy verificável para **Azure Container Apps** e **Render**.
 
 ## O que este repositório entrega
 
@@ -20,66 +20,43 @@ Workflows reutilizáveis (**Reusable Workflows**) do **GitHub Actions** com gera
 
 ### CD (`.github/workflows/cd.yml`)
 - **Verifica a proveniência SLSA da imagem antes de qualquer deploy** (usando `keyless` ou apenas a chave pública `COSIGN_PUBLIC_KEY`);
-- Implanta no Kubernetes/AKS com **`helm upgrade --install --wait --atomic`** sempre pelo **digest imutável (`@sha256:...`)**;
-- Integra com **GitHub Environments** (para aprovações manuais em `hml` e `prd`).
+- Suporta dois destinos de deploy, ambos **pelo digest imutável (`@sha256:...`)**:
+  - **`azure-container-apps`**: autentica via Azure OIDC (`azure/login@v2`) e atualiza o Container App com `az containerapp update --image <repo>@sha256:...`;
+  - **`render`**: dispara deploy na API v1 do Render com `imageUrl: <repo>@sha256:...` (`RENDER_API_KEY`) e aguarda o status ficar `live`;
+- Integra com **GitHub Environments** (para aprovações manuais e secrets separados por ambiente).
 
 ## Estrutura
 
 ```
 .github/workflows/
-├── ci.yml                  # Reusable workflow de CI (Java & React/TypeScript)
-├── cd.yml                  # Reusable workflow de CD (Verify SLSA + Helm --atomic)
-└── self-check.yml          # Validação automática deste repositório
+├── ci.yml                     # Reusable workflow de CI (Java & React/TypeScript)
+├── cd.yml                     # Reusable workflow de CD (Verify SLSA + ACA / Render)
+└── self-check.yml             # Validação automática deste repositório
 scripts/
-├── install-tools.sh        # cosign, gitleaks, trivy e helm pinados por SHA-256
-├── generate-provenance.sh  # Gera statement in-toto / SLSA v1
-├── sign-provenance.sh      # Assina (keyless, Azure Key Vault ou cosign key)
-├── verify-provenance.sh    # Verifica artefatos (arquivos) + política SLSA
+├── install-tools.sh           # cosign, gitleaks e trivy pinados por SHA-256
+├── generate-provenance.sh     # Gera statement in-toto / SLSA v1
+├── sign-provenance.sh         # Assina (keyless, Azure Key Vault ou cosign key)
+├── verify-provenance.sh       # Verifica artefatos (arquivos) + política SLSA
 └── verify-image-provenance.sh # Verifica imagem no registry + política SLSA
 examples/
-├── java/                   # Dockerfile SLSA + exemplo de CI para Java
-├── react-ts/               # Dockerfile SLSA (nginx sem root) + nginx.conf + exemplo de CI
-└── deploy/                 # Exemplo de CD multi-ambiente + Chart Helm (com envFrom e CSI Driver)
+├── java/                      # Dockerfile SLSA + exemplo de CI para Java
+├── react-ts/                  # Dockerfile SLSA (nginx sem root) + nginx.conf + exemplo de CI
+└── deploy/
+    └── cd.yml                 # Exemplo completo CI + CD (Render em dsv + Azure Container Apps em prd)
 ```
 
 ## Uso rápido
 
 ### 1. Aplicação Java
-Copie `examples/java/Dockerfile` para a raiz do seu projeto e `examples/java/ci.yml` para `.github/workflows/ci.yml`:
-
-```yaml
-jobs:
-  ci:
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.0.0
-    with:
-      language: java
-      language_version: "21"
-      container_build: true
-      container_registry: ghcr.io
-      container_repository: meu-usuario/minha-api
-      signing_mode: keyless
-    secrets: inherit
-```
+Copie `examples/java/Dockerfile` para a raiz do seu projeto e `examples/java/ci.yml` para `.github/workflows/ci.yml`.
 
 ### 2. Aplicação React + TypeScript
-Copie `examples/react-ts/Dockerfile` e `examples/react-ts/nginx.conf` para a raiz do seu projeto e `examples/react-ts/ci.yml` para `.github/workflows/ci.yml`:
+Copie `examples/react-ts/Dockerfile` e `examples/react-ts/nginx.conf` para a raiz do seu projeto e `examples/react-ts/ci.yml` para `.github/workflows/ci.yml`.
 
-```yaml
-jobs:
-  ci:
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.0.0
-    with:
-      language: react-ts
-      language_version: "24"
-      container_build: true
-      container_registry: ghcr.io
-      container_repository: meu-usuario/meu-front
-      signing_mode: keyless
-    secrets: inherit
-```
-
-### 3. Deploy (CD) com Helm no Kubernetes/AKS
-Veja o exemplo completo em `examples/deploy/cd.yml` (promoção `dsv` → `tst` → `hml` → `prd`) e o chart Helm em `examples/deploy/chart/` (já compatível com `imagePullSecrets`, `envFrom` e Azure Key Vault CSI Driver).
+### 3. Deploy (CD) no Render e/ou Azure Container Apps
+Veja o exemplo completo em `examples/deploy/cd.yml`:
+- Para **`render`**: configure o secret `RENDER_API_KEY` no GitHub Environment e informe `render_service_id: srv-...`.
+- Para **`azure-container-apps`**: configure os secrets OIDC (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`) no GitHub Environment e informe `azure_resource_group` e `azure_container_app_name`.
 
 ## Versionamento confiável
-Sempre referencie uma **tag fixa** (`@v1.0.0`), nunca `@main`, nos repositórios das aplicações.
+Sempre referencie uma **tag fixa** (`@v1.1.0`), nunca `@main`, nos repositórios das aplicações.

@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   ci:
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.0.0
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.1.0
     with:
       language: react-ts
       language_version: "24"
@@ -29,5 +29,5 @@ jobs:
       # Assinatura SLSA: keyless (OIDC nativo do GitHub) | azureKeyVault | cosignKey
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.0.0
+      templates_ref: v1.1.0
     secrets: inherit

@@ -6,9 +6,9 @@ Este documento define o `buildType` emitido por `.github/workflows/ci.yml` nas a
 
 1. **Runner efêmero:** cada job roda em uma VM `ubuntu-latest` isolada e descartada ao final.
 2. **Isolamento do builder:** o job `provenance` **não faz checkout do código da aplicação** — ele confere os digests SHA-256 produzidos pelo job `build` (e o digest da imagem no registry produzido pelo job `container`), gera o statement in-toto v1 e assina com a credencial isolada.
-3. **Ferramentas pinadas por SHA-256:** `cosign`, `gitleaks`, `trivy` e `helm` são instalados por `scripts/install-tools.sh` verificando o hash SHA-256 exato antes da execução.
+3. **Ferramentas pinadas por SHA-256:** `cosign`, `gitleaks` e `trivy` são instalados por `scripts/install-tools.sh` verificando o hash SHA-256 exato antes da execução.
 4. **Build once:** a imagem de container não recompila o projeto; ela empacota o artefato já verificado do job `build` via BuildKit (`--build-context artifacts=...`).
-5. **Deploy verificável pelo digest:** o workflow de CD (`.github/workflows/cd.yml`) valida a assinatura e a política SLSA (`builder.id`, `source.uri`, `source.ref` e `subject`) antes de executar `helm upgrade --atomic` pelo `@sha256:...`.
+5. **Deploy verificável pelo digest:** o workflow de CD (`.github/workflows/cd.yml`) valida a assinatura e a política SLSA (`builder.id`, `source.uri`, `source.ref` e `subject`) antes de implantar pelo `@sha256:...` no **Azure Container Apps** ou no **Render**.
 
 ## Estrutura do Statement
 

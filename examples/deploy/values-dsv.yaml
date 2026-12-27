@@ -1,7 +1,0 @@
-replicaCount: 1
-env:
-  AMBIENTE: dsv
-ingress:
-  enabled: true
-  className: nginx
-  host: minha-app.dsv.exemplo.com

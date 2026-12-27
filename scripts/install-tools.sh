@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Instala ferramentas fixadas por versão e SHA-256 (rejeita se o hash divergir).
-# Uso: install-tools.sh cosign gitleaks trivy helm
+# Uso: install-tools.sh cosign gitleaks trivy
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -42,11 +42,6 @@ for tool in "$@"; do
       install_one trivy v0.77.0 \
         "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" \
         "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6" "trivy"
-      ;;
-    helm)
-      install_one helm v3.22.2 \
-        "https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz" \
-        "ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd" "linux-amd64/helm"
       ;;
     *)
       slsa_die "Ferramenta desconhecida: $tool"
