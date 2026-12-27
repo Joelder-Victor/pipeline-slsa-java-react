@@ -1,0 +1,33 @@
+name: CI (React + TypeScript + SLSA)
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  ci:
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.0.0
+    with:
+      language: react-ts
+      language_version: "24"
+      node_build_script: build
+      node_artifact_type: app
+      trivy_severity: CRITICAL,HIGH
+
+      # Container no GHCR (ou troque por seu Harbor / ACR)
+      container_build: true
+      container_registry: ghcr.io
+      container_repository: joelder-victor/meu-front-react
+
+      # Assinatura SLSA: keyless (OIDC nativo do GitHub) | azureKeyVault | cosignKey
+      signing_mode: keyless
+      templates_repository: Joelder-Victor/pipeline-slsa-java-react
+      templates_ref: v1.0.0
+    secrets: inherit

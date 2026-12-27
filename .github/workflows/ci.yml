@@ -1,0 +1,824 @@
+name: SLSA CI (Java & TypeScript/React)
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "Linguagem do projeto: java ou react-ts"
+        required: true
+        type: string
+      language_version:
+        description: "Versão do JDK (padrão 21) ou Node.js (padrão 24)"
+        required: false
+        type: string
+        default: ""
+      project_path:
+        description: "Pasta do projeto relativa à raiz do repositório"
+        required: false
+        type: string
+        default: "."
+      java_build_tool:
+        description: "Ferramenta Java: maven ou gradle"
+        required: false
+        type: string
+        default: "maven"
+      node_build_script:
+        description: "Script de build no package.json (React/TypeScript)"
+        required: false
+        type: string
+        default: "build"
+      node_output_dir:
+        description: "Pasta de saída do build React/TS (vazio = auto: dist, build, out)"
+        required: false
+        type: string
+        default: ""
+      node_artifact_type:
+        description: "app (zip da pasta de saída) ou package (npm pack)"
+        required: false
+        type: string
+        default: "app"
+      run_tests:
+        description: "Executar testes unitários"
+        required: false
+        type: boolean
+        default: true
+      fail_on_secrets:
+        description: "Falhar pipeline se o Gitleaks encontrar segredos"
+        required: false
+        type: boolean
+        default: true
+      trivy_severity:
+        description: "Severidades que bloqueiam o build no Trivy (ex.: CRITICAL,HIGH ou CRITICAL)"
+        required: false
+        type: string
+        default: "CRITICAL,HIGH"
+      fail_on_vulnerabilities:
+        description: "Falhar pipeline se o Trivy encontrar vulnerabilidades"
+        required: false
+        type: boolean
+        default: true
+      trivy_ignore_unfixed:
+        description: "Ignorar vulnerabilidades sem correção disponível no Trivy"
+        required: false
+        type: boolean
+        default: true
+      container_build:
+        description: "Construir, analisar e publicar imagem de container"
+        required: false
+        type: boolean
+        default: false
+      container_registry:
+        description: "Registry OCI (ex.: ghcr.io, harbor.exemplo.com, meuacr.azurecr.io)"
+        required: false
+        type: string
+        default: "ghcr.io"
+      container_repository:
+        description: "Repositório da imagem (ex.: apps/finance-api; vazio = github.repository)"
+        required: false
+        type: string
+        default: ""
+      dockerfile:
+        description: "Caminho do Dockerfile relativo ao contexto"
+        required: false
+        type: string
+        default: "Dockerfile"
+      container_context:
+        description: "Contexto do docker build (vazio = project_path)"
+        required: false
+        type: string
+        default: ""
+      signing_mode:
+        description: "Modo de assinatura SLSA: keyless | azureKeyVault | cosignKey"
+        required: false
+        type: string
+        default: "keyless"
+      signing_kms_key:
+        description: "(azureKeyVault) URI da chave: azurekms://<kv>.vault.azure.net/<chave>"
+        required: false
+        type: string
+        default: ""
+      sign_pull_requests:
+        description: "Publicar e assinar também em Pull Requests"
+        required: false
+        type: boolean
+        default: false
+      templates_repository:
+        description: "Repositório confiável que contém este workflow e scripts/"
+        required: false
+        type: string
+        default: "Joelder-Victor/pipeline-slsa-java-react"
+      templates_ref:
+        description: "Tag/ref fixa do repositório de templates (ex.: v1.0.0)"
+        required: false
+        type: string
+        default: "v1.0.0"
+
+    secrets:
+      REGISTRY_USERNAME:
+        description: "Usuário/robot do registry (vazio + ghcr.io usa github.actor)"
+        required: false
+      REGISTRY_PASSWORD:
+        description: "Senha/token do registry (vazio + ghcr.io usa GITHUB_TOKEN)"
+        required: false
+      AZURE_CLIENT_ID:
+        description: "(azureKeyVault) Client ID da identidade federada (OIDC)"
+        required: false
+      AZURE_TENANT_ID:
+        description: "(azureKeyVault) Tenant ID da Azure"
+        required: false
+      AZURE_SUBSCRIPTION_ID:
+        description: "(azureKeyVault) Subscription ID da Azure"
+        required: false
+      COSIGN_PRIVATE_KEY:
+        description: "(cosignKey) Conteúdo PEM da chave privada cosign"
+        required: false
+      COSIGN_PASSWORD:
+        description: "(cosignKey) Senha da chave privada cosign"
+        required: false
+      COSIGN_PUBLIC_KEY:
+        description: "(cosignKey) Conteúdo PEM da chave pública cosign"
+        required: false
+
+    outputs:
+      image_name:
+        description: "Nome da imagem publicada (<registry>/<repo>)"
+        value: ${{ jobs.container.outputs.image_name }}
+      image_digest:
+        description: "Digest imutável da imagem (sha256:...)"
+        value: ${{ jobs.container.outputs.image_digest }}
+      image_ref:
+        description: "Referência completa imutável (<registry>/<repo>@sha256:...)"
+        value: ${{ jobs.container.outputs.image_ref }}
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  # ===========================================================================
+  # 1. Segurança: Gitleaks (segredos no histórico completo)
+  # ===========================================================================
+  security-secrets:
+    name: Segurança – Gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout da aplicação (histórico completo)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout dos scripts confiáveis
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.templates_repository }}
+          ref: ${{ inputs.templates_ref }}
+          path: .slsa-templates
+          persist-credentials: false
+
+      - name: Instalar Gitleaks (fixado por SHA-256)
+        run: bash .slsa-templates/scripts/install-tools.sh gitleaks
+
+      - name: Detectar segredos no histórico Git
+        env:
+          EXIT_CODE: ${{ inputs.fail_on_secrets && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/security-secrets"
+          gitleaks git --no-banner --redact \
+            --report-format sarif --report-path "${RUNNER_TEMP}/security-secrets/gitleaks.sarif" \
+            --exit-code "$EXIT_CODE" .
+
+      - name: Publicar relatório Gitleaks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-secrets
+          path: ${{ runner.temp }}/security-secrets
+
+  # ===========================================================================
+  # 2. Segurança: Trivy (SCA + IaC) e SBOM CycloneDX
+  # ===========================================================================
+  security-sca:
+    name: Segurança – Trivy SCA e SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout da aplicação
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout dos scripts confiáveis
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.templates_repository }}
+          ref: ${{ inputs.templates_ref }}
+          path: .slsa-templates
+          persist-credentials: false
+
+      - name: Restaurar cache Maven (evita 429 do Maven Central no Trivy)
+        if: inputs.language == 'java' && inputs.java_build_tool == 'maven'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles(format('{0}/**/pom.xml', inputs.project_path)) }}
+          restore-keys: |
+            maven-${{ runner.os }}-
+
+      - name: Instalar Trivy (fixado por SHA-256)
+        run: bash .slsa-templates/scripts/install-tools.sh trivy
+
+      - name: Analisar vulnerabilidades e gerar SBOM (CycloneDX)
+        env:
+          PROJECT_PATH: ${{ inputs.project_path }}
+          SEVERITY: ${{ inputs.trivy_severity }}
+          IGNORE_UNFIXED: ${{ inputs.trivy_ignore_unfixed && 'true' || 'false' }}
+          EXIT_CODE: ${{ inputs.fail_on_vulnerabilities && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/security-sca"
+          trivy fs --quiet --skip-dirs .slsa-templates \
+            --format cyclonedx --output "${RUNNER_TEMP}/security-sca/sbom.cdx.json" "$PROJECT_PATH"
+          rc=0
+          trivy fs --quiet --skip-dirs .slsa-templates --scanners vuln,misconfig \
+            --severity "$SEVERITY" --ignore-unfixed="$IGNORE_UNFIXED" \
+            --format json --output "${RUNNER_TEMP}/security-sca/trivy.json" \
+            --exit-code "$EXIT_CODE" "$PROJECT_PATH" || rc=$?
+          trivy convert --format table "${RUNNER_TEMP}/security-sca/trivy.json"
+          exit "$rc"
+
+      - name: Publicar relatório Trivy e SBOM
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-sca
+          path: ${{ runner.temp }}/security-sca
+
+  # ===========================================================================
+  # 3. Build (Java ou TypeScript/React) + digests SHA-256 dos artefatos
+  # ===========================================================================
+  build:
+    name: Build (${{ inputs.language }})
+    runs-on: ubuntu-latest
+    outputs:
+      hashes: ${{ steps.subjects.outputs.hashes }}
+    steps:
+      - name: Validar linguagem suportada
+        env:
+          LANG_IN: ${{ inputs.language }}
+        run: |
+          case "$LANG_IN" in
+            java|react-ts) ;;
+            *) echo "::error::Linguagem inválida '$LANG_IN'. Use 'java' ou 'react-ts'."; exit 1 ;;
+          esac
+
+      - name: Checkout da aplicação
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # ---------------- Java (Maven ou Gradle) ----------------
+      - name: Configurar JDK ${{ inputs.language_version || '21' }}
+        if: inputs.language == 'java'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.language_version || '21' }}
+
+      - name: Cache Maven
+        if: inputs.language == 'java' && inputs.java_build_tool == 'maven'
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles(format('{0}/**/pom.xml', inputs.project_path)) }}
+          restore-keys: |
+            maven-${{ runner.os }}-
+
+      - name: Build Maven
+        if: inputs.language == 'java' && inputs.java_build_tool == 'maven'
+        working-directory: ${{ inputs.project_path }}
+        env:
+          SKIP_TESTS: ${{ inputs.run_tests && '' || '-DskipTests' }}
+        run: |
+          set -euo pipefail
+          mvn --version
+          mvn -B -ntp $SKIP_TESTS verify
+
+      - name: Cache Gradle
+        if: inputs.language == 'java' && inputs.java_build_tool == 'gradle'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles(format('{0}/**/*.gradle*', inputs.project_path), format('{0}/**/gradle-wrapper.properties', inputs.project_path)) }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Build Gradle
+        if: inputs.language == 'java' && inputs.java_build_tool == 'gradle'
+        working-directory: ${{ inputs.project_path }}
+        env:
+          SKIP_TESTS: ${{ inputs.run_tests && '' || '-x test' }}
+        run: |
+          set -euo pipefail
+          if [ -f ./gradlew ]; then chmod +x ./gradlew; GRADLE=./gradlew; else GRADLE=gradle; fi
+          $GRADLE --version
+          $GRADLE build --no-daemon --console=plain $SKIP_TESTS
+
+      - name: Coletar artefatos Java
+        if: inputs.language == 'java'
+        working-directory: ${{ inputs.project_path }}
+        env:
+          BUILD_TOOL: ${{ inputs.java_build_tool }}
+        run: |
+          set -euo pipefail
+          dist="${RUNNER_TEMP}/dist"
+          mkdir -p "$dist"
+          if [ "$BUILD_TOOL" = maven ]; then
+            regex='.*/target/[^/]+\.(jar|war|ear)'
+          else
+            regex='.*/build/libs/[^/]+\.(jar|war|ear)'
+          fi
+          find . -regextype posix-extended -type f -regex "$regex" \
+            ! -name '*-sources.jar' ! -name '*-javadoc.jar' ! -name '*-tests.jar' \
+            ! -name '*-plain.jar' ! -name 'original-*' -print0 |
+          while IFS= read -r -d '' f; do
+            name="$(basename "$f")"
+            [ ! -e "$dist/$name" ] || { echo "::error::Artefato duplicado: $name"; exit 1; }
+            cp "$f" "$dist/$name"
+            echo "Artefato: $f"
+          done
+
+      # ---------------- TypeScript / React (npm, pnpm ou yarn) ----------------
+      - name: Configurar Node.js ${{ inputs.language_version || '24' }}
+        if: inputs.language == 'react-ts'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.language_version || '24' }}
+
+      - name: Detectar gerenciador de pacotes (lockfile obrigatório)
+        if: inputs.language == 'react-ts'
+        id: node_pm
+        working-directory: ${{ inputs.project_path }}
+        run: |
+          set -euo pipefail
+          if   [ -f package-lock.json ]; then pm=npm;  lock=package-lock.json
+          elif [ -f pnpm-lock.yaml ];    then pm=pnpm; lock=pnpm-lock.yaml
+          elif [ -f yarn.lock ];         then pm=yarn; lock=yarn.lock
+          else
+            echo "::error::Nenhum lockfile (package-lock.json, pnpm-lock.yaml ou yarn.lock) encontrado"
+            exit 1
+          fi
+          if [ "$pm" != npm ]; then
+            corepack enable
+            export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+            "$pm" --version
+          fi
+          echo "pm=$pm" >> "$GITHUB_OUTPUT"
+          echo "lock=$lock" >> "$GITHUB_OUTPUT"
+          echo "Gerenciador detectado: $pm ($lock)"
+
+      - name: Cache Node.js
+        if: inputs.language == 'react-ts'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/.node-cache
+          key: node-${{ runner.os }}-${{ steps.node_pm.outputs.pm }}-${{ hashFiles(format('{0}/{1}', inputs.project_path, steps.node_pm.outputs.lock)) }}
+          restore-keys: |
+            node-${{ runner.os }}-${{ steps.node_pm.outputs.pm }}-
+
+      - name: Instalar dependências, testar e compilar (React/TypeScript)
+        if: inputs.language == 'react-ts'
+        working-directory: ${{ inputs.project_path }}
+        env:
+          PM: ${{ steps.node_pm.outputs.pm }}
+          RUN_TESTS: ${{ inputs.run_tests && 'true' || 'false' }}
+          BUILD_SCRIPT: ${{ inputs.node_build_script }}
+          ARTIFACT_TYPE: ${{ inputs.node_artifact_type }}
+          OUTPUT_DIR: ${{ inputs.node_output_dir }}
+          CI: "true"
+          npm_config_cache: ${{ runner.temp }}/.node-cache/npm
+          PNPM_STORE_DIR: ${{ runner.temp }}/.node-cache/pnpm
+          YARN_CACHE_FOLDER: ${{ runner.temp }}/.node-cache/yarn
+        run: |
+          set -euo pipefail
+          case "$PM" in
+            npm)  npm ci --no-fund --no-audit ;;
+            pnpm) pnpm install --frozen-lockfile --store-dir "$PNPM_STORE_DIR" ;;
+            yarn) if [ -f .yarnrc.yml ]; then yarn install --immutable
+                  else yarn install --frozen-lockfile --non-interactive; fi ;;
+          esac
+
+          if [ "$RUN_TESTS" = true ]; then
+            if node -e 'process.exit(require("./package.json").scripts?.test ? 0 : 1)'; then
+              "$PM" run test
+            else
+              echo "::warning::Script 'test' não definido no package.json"
+            fi
+          fi
+
+          if [ -n "$BUILD_SCRIPT" ]; then
+            NODE_ENV=production "$PM" run "$BUILD_SCRIPT"
+          fi
+
+          dist="${RUNNER_TEMP}/dist"
+          mkdir -p "$dist"
+          if [ "$ARTIFACT_TYPE" = package ]; then
+            npm pack --ignore-scripts --pack-destination "$dist"
+          else
+            out="$OUTPUT_DIR"
+            if [ -z "$out" ]; then
+              for d in dist build out; do [ -d "$d" ] && { out="$d"; break; }; done
+            fi
+            [ -n "$out" ] && [ -d "$out" ] || { echo "::error::Pasta de saída do build não encontrada (informe node_output_dir)"; exit 1; }
+            [ -n "$(ls -A "$out")" ] || { echo "::error::Pasta de saída vazia: $out"; exit 1; }
+            repo_short="${GITHUB_REPOSITORY##*/}"
+            name="$(printf '%s-%s' "$repo_short" "$GITHUB_RUN_NUMBER" | tr -c 'A-Za-z0-9._+-' '_')"
+            (cd "$out" && zip -X -q -r "$dist/$name.zip" .)
+            echo "Empacotado: $out -> $name.zip"
+          fi
+
+      # ---------------- Calcular hashes SHA-256 (subjects SLSA) ----------------
+      - name: Calcular digests SHA-256 dos artefatos
+        id: subjects
+        run: |
+          set -euo pipefail
+          dist="${RUNNER_TEMP}/dist"
+          meta="${RUNNER_TEMP}/build-metadata"
+          mkdir -p "$meta"
+          cd "$dist"
+          mapfile -d '' files < <(find . -mindepth 1 -maxdepth 1 -type f -printf '%f\0' | sort -z)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::Nenhum artefato gerado em dist"; exit 1; }
+          for f in "${files[@]}"; do
+            [[ "$f" =~ ^[A-Za-z0-9._+-]+$ ]] || { echo "::error::Nome de artefato inválido: $f"; exit 1; }
+          done
+          sha256sum -- "${files[@]}" > "$meta/subjects.sha256"
+          cat "$meta/subjects.sha256"
+          hashes_b64="$(base64 -w0 "$meta/subjects.sha256")"
+          echo "hashes=${hashes_b64}" >> "$GITHUB_OUTPUT"
+          jq -n \
+            --arg os "${RUNNER_OS}" \
+            --arg arch "${RUNNER_ARCH}" \
+            --arg lang "${{ inputs.language }}" \
+            '{os: $os, arch: $arch, language: $lang}' > "$meta/metadata.json"
+
+      - name: Publicar artefatos (dist)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+
+      - name: Publicar metadados do build
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-metadata
+          path: ${{ runner.temp }}/build-metadata
+
+  # ===========================================================================
+  # 4. Container (opcional): BuildKit com --build-context artifacts + Trivy
+  # ===========================================================================
+  container:
+    name: Imagem de container
+    needs: [build]
+    if: inputs.container_build
+    runs-on: ubuntu-latest
+    outputs:
+      image_name: ${{ steps.image.outputs.name }}
+      image_digest: ${{ steps.image.outputs.digest }}
+      image_ref: ${{ steps.image.outputs.ref }}
+    steps:
+      - name: Checkout da aplicação
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout dos scripts confiáveis
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.templates_repository }}
+          ref: ${{ inputs.templates_ref }}
+          path: .slsa-templates
+          persist-credentials: false
+
+      - name: Baixar artefatos do Build
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+
+      - name: Conferir integridade dos artefatos contra os digests do Build
+        env:
+          SLSA_HASHES: ${{ needs.build.outputs.hashes }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/dist"
+          printf '%s' "$SLSA_HASHES" | base64 -d > "${RUNNER_TEMP}/subjects.sha256"
+          sha256sum --quiet --strict -c "${RUNNER_TEMP}/subjects.sha256"
+          [ "$(wc -l < "${RUNNER_TEMP}/subjects.sha256")" -eq "$(find . -mindepth 1 -maxdepth 1 | wc -l)" ] \
+            || { echo "::error::dist difere do conjunto declarado pelo Build"; exit 1; }
+          echo "Artefatos conferidos com sucesso."
+
+      - name: Instalar Trivy (fixado por SHA-256)
+        run: bash .slsa-templates/scripts/install-tools.sh trivy
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login no registry
+        if: github.event_name != 'pull_request' || inputs.sign_pull_requests
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ inputs.container_registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || github.token }}
+
+      - name: Construir, publicar e analisar imagem
+        id: image
+        env:
+          REGISTRY: ${{ inputs.container_registry }}
+          IMAGE_REPOSITORY: ${{ inputs.container_repository }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.container_context || inputs.project_path }}
+          SIGN_PRS: ${{ inputs.sign_pull_requests && 'true' || 'false' }}
+          SEVERITY: ${{ inputs.trivy_severity }}
+          IGNORE_UNFIXED: ${{ inputs.trivy_ignore_unfixed && 'true' || 'false' }}
+          EXIT_CODE: ${{ inputs.fail_on_vulnerabilities && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/security-image" "${RUNNER_TEMP}/image"
+          push=false
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || [ "$SIGN_PRS" = true ]; then push=true; fi
+
+          repo="$IMAGE_REPOSITORY"
+          [ -n "$repo" ] || repo="$(printf '%s' "$GITHUB_REPOSITORY" | tr 'A-Z' 'a-z')"
+          name="${REGISTRY}/${repo}"
+          tag="${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          source_uri="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          if [ "$push" = true ]; then output=--push; else output=--load; fi
+          docker buildx build \
+            --file "${CONTEXT}/${DOCKERFILE}" \
+            --build-context "artifacts=${RUNNER_TEMP}/dist" \
+            --tag "${name}:${tag}" \
+            --label "org.opencontainers.image.source=${source_uri}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${tag}" \
+            --provenance=false --sbom=false \
+            "$output" "$CONTEXT"
+
+          if [ "$push" = true ]; then
+            digest="$(docker buildx imagetools inspect "${name}:${tag}" --format '{{json .Manifest}}' | jq -r .digest)"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Digest inválido: $digest"; exit 1; }
+            ref="${name}@${digest}"
+            src=remote
+          else
+            digest=""
+            ref="${name}:${tag}"
+            src=docker
+            echo "::warning::Build de PR: imagem construída e analisada, mas não publicada"
+          fi
+
+          trivy image --quiet --image-src "$src" --format cyclonedx \
+            --output "${RUNNER_TEMP}/security-image/sbom-image.cdx.json" "$ref"
+          rc=0
+          trivy image --quiet --image-src "$src" --scanners vuln \
+            --severity "$SEVERITY" --ignore-unfixed="$IGNORE_UNFIXED" \
+            --format json --output "${RUNNER_TEMP}/security-image/trivy-image.json" \
+            --exit-code "$EXIT_CODE" "$ref" || rc=$?
+          trivy convert --format table "${RUNNER_TEMP}/security-image/trivy-image.json"
+          [ "$rc" -eq 0 ] || exit "$rc"
+
+          if [ "$push" = true ]; then
+            jq -n --arg name "$name" --arg digest "$digest" --arg tag "$tag" \
+              '{name: $name, digest: $digest, tag: $tag, ref: ($name + "@" + $digest)}' > "${RUNNER_TEMP}/image/image.json"
+            cat "${RUNNER_TEMP}/image/image.json"
+            echo "name=${name}" >> "$GITHUB_OUTPUT"
+            echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+            echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publicar relatório e SBOM da imagem
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-image
+          path: ${{ runner.temp }}/security-image
+
+      - name: Publicar referência da imagem (image.json)
+        if: success() && (github.event_name != 'pull_request' || inputs.sign_pull_requests)
+        uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+
+  # ===========================================================================
+  # 5. Proveniência SLSA (isolada do build – sem checkout do código da app!)
+  # ===========================================================================
+  provenance:
+    name: Proveniência SLSA (gerar e assinar)
+    needs: [security-secrets, security-sca, build, container]
+    if: |
+      always() &&
+      needs.security-secrets.result == 'success' &&
+      needs.security-sca.result == 'success' &&
+      needs.build.result == 'success' &&
+      (needs.container.result == 'success' || needs.container.result == 'skipped') &&
+      (github.event_name != 'pull_request' || inputs.sign_pull_requests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout apenas dos scripts confiáveis (sem código da aplicação)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.templates_repository }}
+          ref: ${{ inputs.templates_ref }}
+          path: .slsa-templates
+          persist-credentials: false
+
+      - name: Instalar Cosign (fixado por SHA-256)
+        run: bash .slsa-templates/scripts/install-tools.sh cosign
+
+      - name: Baixar artefatos para conferência
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Login no Azure (OIDC para Azure Key Vault)
+        if: inputs.signing_mode == 'azureKeyVault'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login no registry (para anexar atestação à imagem)
+        if: inputs.container_build
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ inputs.container_registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || github.token }}
+
+      - name: Gerar e assinar proveniência SLSA v1
+        env:
+          SLSA_HASHES: ${{ needs.build.outputs.hashes }}
+          IMAGE_NAME: ${{ needs.container.outputs.image_name }}
+          IMAGE_DIGEST: ${{ needs.container.outputs.image_digest }}
+          TEMPLATES_REPOSITORY: ${{ inputs.templates_repository }}
+          TEMPLATES_REF: ${{ inputs.templates_ref }}
+          SIGNING_MODE: ${{ inputs.signing_mode }}
+          SIGNING_KMS_KEY: ${{ inputs.signing_kms_key }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          SLSA_INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          TEMPLATES_VERSION="$(git -C .slsa-templates rev-parse HEAD)"
+          export TEMPLATES_VERSION
+          art="${RUNNER_TEMP}/artifacts"
+          out="${RUNNER_TEMP}/provenance"
+          mkdir -p "$out"
+
+          sign_flags=()
+          case "$SIGNING_MODE" in
+            keyless)
+              sign_flags=(--keyless)
+              ;;
+            azureKeyVault)
+              [ -n "$SIGNING_KMS_KEY" ] || { echo "::error::signing_kms_key é obrigatório no modo azureKeyVault"; exit 1; }
+              sign_flags=(--key "$SIGNING_KMS_KEY")
+              ;;
+            cosignKey)
+              [ -n "$COSIGN_PRIVATE_KEY" ] || { echo "::error::Secret COSIGN_PRIVATE_KEY ausente"; exit 1; }
+              printf '%s' "$COSIGN_PRIVATE_KEY" > "${RUNNER_TEMP}/cosign.key"
+              chmod 600 "${RUNNER_TEMP}/cosign.key"
+              sign_flags=(--key "${RUNNER_TEMP}/cosign.key")
+              ;;
+            *)
+              echo "::error::signing_mode inválido: $SIGNING_MODE"
+              exit 1
+              ;;
+          esac
+
+          # 1) Proveniência dos arquivos (dist)
+          bash .slsa-templates/scripts/generate-provenance.sh \
+            --hashes-b64 "$SLSA_HASHES" \
+            --dist "$art/dist" \
+            --build-metadata "$art/build-metadata/metadata.json" \
+            --byproducts "$art/security-secrets" \
+            --byproducts "$art/security-sca" \
+            --output "$out/statement.json"
+
+          bash .slsa-templates/scripts/sign-provenance.sh \
+            --statement "$out/statement.json" \
+            "${sign_flags[@]}" \
+            --bundle "$out/provenance.sigstore.json"
+
+          # 2) Proveniência da imagem de container (se habilitado)
+          if [ -n "${IMAGE_NAME:-}" ] && [ -n "${IMAGE_DIGEST:-}" ]; then
+            bash .slsa-templates/scripts/generate-provenance.sh \
+              --image-name "$IMAGE_NAME" \
+              --image-digest "$IMAGE_DIGEST" \
+              --hashes-b64 "$SLSA_HASHES" \
+              --dist "$art/dist" \
+              --build-metadata "$art/build-metadata/metadata.json" \
+              --byproducts "$art/security-secrets" \
+              --byproducts "$art/security-sca" \
+              --byproducts "$art/security-image" \
+              --output "$out/image-statement.json"
+
+            bash .slsa-templates/scripts/sign-provenance.sh \
+              --statement "$out/image-statement.json" \
+              "${sign_flags[@]}" \
+              --image "${IMAGE_NAME}@${IMAGE_DIGEST}"
+          fi
+
+      - name: Publicar proveniência assinada
+        uses: actions/upload-artifact@v4
+        with:
+          name: provenance
+          path: ${{ runner.temp }}/provenance
+
+  # ===========================================================================
+  # 6. Verificação SLSA (confere assinatura + política nos arquivos e na imagem)
+  # ===========================================================================
+  verify:
+    name: Verificar proveniência SLSA
+    needs: [build, container, provenance]
+    if: |
+      always() &&
+      needs.provenance.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout apenas dos scripts confiáveis
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.templates_repository }}
+          ref: ${{ inputs.templates_ref }}
+          path: .slsa-templates
+          persist-credentials: false
+
+      - name: Instalar Cosign (fixado por SHA-256)
+        run: bash .slsa-templates/scripts/install-tools.sh cosign
+
+      - name: Baixar dist e proveniência
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Login no Azure (para verificar com chave pública do Key Vault)
+        if: inputs.signing_mode == 'azureKeyVault' && secrets.COSIGN_PUBLIC_KEY == ''
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login no registry
+        if: inputs.container_build
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ inputs.container_registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || github.token }}
+
+      - name: Verificar proveniência dos artefatos e da imagem
+        env:
+          IMAGE_REF: ${{ needs.container.outputs.image_ref }}
+          TEMPLATES_REPOSITORY: ${{ inputs.templates_repository }}
+          TEMPLATES_REF: ${{ inputs.templates_ref }}
+          SIGNING_MODE: ${{ inputs.signing_mode }}
+          SIGNING_KMS_KEY: ${{ inputs.signing_kms_key }}
+          COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          verify_flags=()
+          if [ "$SIGNING_MODE" = keyless ]; then
+            verify_flags=(--keyless --cert-identity-regexp "^https://github\.com/${TEMPLATES_REPOSITORY}/\.github/workflows/ci\.yml@")
+          elif [ -n "$COSIGN_PUBLIC_KEY" ]; then
+            printf '%s' "$COSIGN_PUBLIC_KEY" > "${RUNNER_TEMP}/cosign.pub"
+            verify_flags=(--key "${RUNNER_TEMP}/cosign.pub")
+          else
+            verify_flags=(--key "$SIGNING_KMS_KEY")
+          fi
+
+          bash .slsa-templates/scripts/verify-provenance.sh \
+            --bundle "${RUNNER_TEMP}/artifacts/provenance/provenance.sigstore.json" \
+            "${verify_flags[@]}" \
+            --dist "${RUNNER_TEMP}/artifacts/dist" \
+            --builder-id auto \
+            --source-uri auto \
+            --source-ref "$GITHUB_REF"
+
+          if [ -n "${IMAGE_REF:-}" ]; then
+            bash .slsa-templates/scripts/verify-image-provenance.sh \
+              --image "$IMAGE_REF" \
+              "${verify_flags[@]}" \
+              --builder-id auto \
+              --source-uri auto \
+              --source-ref "$GITHUB_REF"
+          fi

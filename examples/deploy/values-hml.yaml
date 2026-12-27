@@ -1,0 +1,7 @@
+replicaCount: 1
+env:
+  AMBIENTE: hml
+ingress:
+  enabled: true
+  className: nginx
+  host: minha-app.hml.exemplo.com

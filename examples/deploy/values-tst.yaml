@@ -1,0 +1,7 @@
+replicaCount: 1
+env:
+  AMBIENTE: tst
+ingress:
+  enabled: true
+  className: nginx
+  host: minha-app.tst.exemplo.com

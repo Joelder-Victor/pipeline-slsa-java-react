@@ -1,0 +1,171 @@
+name: SLSA CD (Verify + Helm Deploy)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Nome do GitHub Environment (onde ficam aprovações e secrets do ambiente)"
+        required: true
+        type: string
+      image_ref:
+        description: "Referência imutável da imagem (<registry>/<repo>@sha256:...)"
+        required: true
+        type: string
+      container_registry:
+        description: "Registry OCI da imagem (ex.: ghcr.io, harbor.exemplo.com)"
+        required: true
+        type: string
+      release_name:
+        description: "Nome do release Helm"
+        required: true
+        type: string
+      namespace:
+        description: "Namespace do Kubernetes"
+        required: true
+        type: string
+      chart_path:
+        description: "Caminho do chart Helm no repositório da aplicação"
+        required: false
+        type: string
+        default: "deploy/chart"
+      values_file:
+        description: "Arquivo values do ambiente (ex.: deploy/values-dsv.yaml)"
+        required: false
+        type: string
+        default: ""
+      allowed_source_ref_regex:
+        description: "Regex das branches permitidas na proveniência SLSA (ex.: ^refs/heads/main$)"
+        required: false
+        type: string
+        default: "^refs/heads/main$"
+      trusted_builder_ref_regex:
+        description: "Regex das refs confiáveis do builder (ex.: ^v[0-9]+\\..*)"
+        required: false
+        type: string
+        default: "^(refs/tags/)?v[0-9]+\\..*"
+      signing_mode:
+        description: "Modo de verificação: keyless | cosignKey"
+        required: false
+        type: string
+        default: "keyless"
+      helm_timeout:
+        description: "Timeout do helm upgrade --atomic"
+        required: false
+        type: string
+        default: "5m"
+      templates_repository:
+        description: "Repositório confiável dos workflows e scripts SLSA"
+        required: false
+        type: string
+        default: "Joelder-Victor/pipeline-slsa-java-react"
+      templates_ref:
+        description: "Tag/ref fixa do repositório de templates"
+        required: false
+        type: string
+        default: "v1.0.0"
+
+    secrets:
+      REGISTRY_USERNAME:
+        description: "Usuário/robot somente leitura do registry (ex.: robot$cd-pull)"
+        required: false
+      REGISTRY_PASSWORD:
+        description: "Senha/token somente leitura do registry"
+        required: false
+      COSIGN_PUBLIC_KEY:
+        description: "(cosignKey) Chave pública PEM para verificar a atestação (sem acesso ao Key Vault)"
+        required: false
+      KUBECONFIG_B64:
+        description: "Kubeconfig em base64 (com ServiceAccount restrito ao namespace)"
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  deploy:
+    name: Deploy (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout da aplicação (chart e values)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout dos scripts confiáveis
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.templates_repository }}
+          ref: ${{ inputs.templates_ref }}
+          path: .slsa-templates
+          persist-credentials: false
+
+      - name: Instalar Cosign e Helm (fixados por SHA-256)
+        run: bash .slsa-templates/scripts/install-tools.sh cosign helm
+
+      - name: Login no registry (somente leitura)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ inputs.container_registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || github.token }}
+
+      - name: Verificar proveniência SLSA da imagem antes do deploy
+        env:
+          IMAGE_REF: ${{ inputs.image_ref }}
+          SIGNING_MODE: ${{ inputs.signing_mode }}
+          COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}
+          TEMPLATES_REPOSITORY: ${{ inputs.templates_repository }}
+          TEMPLATES_REF: ${{ inputs.templates_ref }}
+          TRUSTED_REF_REGEX: ${{ inputs.trusted_builder_ref_regex }}
+          ALLOWED_SRC_REF: ${{ inputs.allowed_source_ref_regex }}
+        run: |
+          set -euo pipefail
+          verify_flags=()
+          if [ "$SIGNING_MODE" = keyless ]; then
+            verify_flags=(--keyless --cert-identity-regexp "^https://github\.com/${TEMPLATES_REPOSITORY}/\.github/workflows/ci\.yml@")
+          else
+            [ -n "$COSIGN_PUBLIC_KEY" ] || { echo "::error::Secret COSIGN_PUBLIC_KEY ausente"; exit 1; }
+            printf '%s' "$COSIGN_PUBLIC_KEY" > "${RUNNER_TEMP}/cosign.pub"
+            verify_flags=(--key "${RUNNER_TEMP}/cosign.pub")
+          fi
+
+          bash .slsa-templates/scripts/verify-image-provenance.sh \
+            --image "$IMAGE_REF" \
+            "${verify_flags[@]}" \
+            --builder-ref-regex "$TRUSTED_REF_REGEX" \
+            --source-uri auto \
+            --source-ref-regex "$ALLOWED_SRC_REF"
+
+      - name: Implantar no Kubernetes pelo digest (Helm --atomic)
+        env:
+          IMAGE_REF: ${{ inputs.image_ref }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+          NAMESPACE: ${{ inputs.namespace }}
+          CHART_PATH: ${{ inputs.chart_path }}
+          VALUES_FILE: ${{ inputs.values_file }}
+          HELM_TIMEOUT: ${{ inputs.helm_timeout }}
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_REF" =~ ^([^@[:space:]]+)@(sha256:[0-9a-f]{64})$ ]] \
+            || { echo "::error::image_ref deve ser <repo>@sha256:<64 hex>"; exit 1; }
+          repo="${BASH_REMATCH[1]}"
+          digest="${BASH_REMATCH[2]}"
+
+          printf '%s' "$KUBECONFIG_B64" | base64 -d > "${RUNNER_TEMP}/kubeconfig"
+          chmod 600 "${RUNNER_TEMP}/kubeconfig"
+          export KUBECONFIG="${RUNNER_TEMP}/kubeconfig"
+
+          extra_args=()
+          if [ -n "$VALUES_FILE" ]; then
+            extra_args+=(-f "$VALUES_FILE")
+          fi
+
+          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH" \
+            --namespace "$NAMESPACE" \
+            "${extra_args[@]}" \
+            --set "image.repository=${repo},image.digest=${digest}" \
+            --wait --atomic --timeout "$HELM_TIMEOUT" --history-max 10

@@ -1,0 +1,94 @@
+name: CI + CD (SLSA completo)
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  ci:
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.0.0
+    with:
+      language: java
+      language_version: "21"
+      container_build: true
+      container_registry: ghcr.io
+      container_repository: joelder-victor/finance-api
+      signing_mode: keyless
+      templates_repository: Joelder-Victor/pipeline-slsa-java-react
+      templates_ref: v1.0.0
+    secrets: inherit
+
+  deploy-dsv:
+    needs: [ci]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.0.0
+    with:
+      environment: finance-api-dsv
+      image_ref: ${{ needs.ci.outputs.image_ref }}
+      container_registry: ghcr.io
+      release_name: finance-api
+      namespace: dsv-finance-api
+      values_file: deploy/values-dsv.yaml
+      allowed_source_ref_regex: "^refs/heads/(develop|main)$"
+      signing_mode: keyless
+      templates_repository: Joelder-Victor/pipeline-slsa-java-react
+      templates_ref: v1.0.0
+    secrets: inherit
+
+  deploy-tst:
+    needs: [ci, deploy-dsv]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.0.0
+    with:
+      environment: finance-api-tst
+      image_ref: ${{ needs.ci.outputs.image_ref }}
+      container_registry: ghcr.io
+      release_name: finance-api
+      namespace: tst-finance-api
+      values_file: deploy/values-tst.yaml
+      allowed_source_ref_regex: "^refs/heads/main$"
+      signing_mode: keyless
+      templates_repository: Joelder-Victor/pipeline-slsa-java-react
+      templates_ref: v1.0.0
+    secrets: inherit
+
+  deploy-hml:
+    needs: [ci, deploy-tst]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.0.0
+    with:
+      environment: finance-api-hml
+      image_ref: ${{ needs.ci.outputs.image_ref }}
+      container_registry: ghcr.io
+      release_name: finance-api
+      namespace: hml-finance-api
+      values_file: deploy/values-hml.yaml
+      allowed_source_ref_regex: "^refs/heads/main$"
+      signing_mode: keyless
+      templates_repository: Joelder-Victor/pipeline-slsa-java-react
+      templates_ref: v1.0.0
+    secrets: inherit
+
+  deploy-prd:
+    needs: [ci, deploy-hml]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.0.0
+    with:
+      environment: finance-api-prd
+      image_ref: ${{ needs.ci.outputs.image_ref }}
+      container_registry: ghcr.io
+      release_name: finance-api
+      namespace: finance-api
+      values_file: deploy/values-prd.yaml
+      allowed_source_ref_regex: "^refs/heads/main$"
+      signing_mode: keyless
+      templates_repository: Joelder-Victor/pipeline-slsa-java-react
+      templates_ref: v1.0.0
+    secrets: inherit
