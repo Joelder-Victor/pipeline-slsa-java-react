@@ -13,49 +13,49 @@ permissions:
 
 jobs:
   ci:
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.1.0
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.1.1
     with:
       language: java                  # ou react-ts
       language_version: "21"          # ou "24" para react-ts
       container_build: true
       container_registry: ghcr.io
-      container_repository: joelder-victor/finance-api
+      container_repository: meu-usuario/minha-app
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.1.0
+      templates_ref: v1.1.1
     secrets: inherit
 
-  # Exemplo: ambiente de desenvolvimento/homologação no Render (pelo digest verificado)
-  deploy-dsv-render:
+  # Exemplo: ambiente de homologação no Render (pelo digest verificado)
+  deploy-hml-render:
     needs: [ci]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.0
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.1
     with:
-      environment: dsv
+      environment: hml
       deploy_target: render
       image_ref: ${{ needs.ci.outputs.image_ref }}
       container_registry: ghcr.io
-      render_service_id: srv-xxxxxxxxxxxx
+      render_service_id: ${{ vars.RENDER_SERVICE_ID_HML }}
       allowed_source_ref_regex: "^refs/heads/(develop|main)$"
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.1.0
+      templates_ref: v1.1.1
     secrets: inherit
 
   # Exemplo: produção no Azure Container Apps (aprovação no GitHub Environment 'prd')
   deploy-prd-aca:
-    needs: [ci, deploy-dsv-render]
+    needs: [ci, deploy-hml-render]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.0
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.1
     with:
       environment: prd
       deploy_target: azure-container-apps
       image_ref: ${{ needs.ci.outputs.image_ref }}
       container_registry: ghcr.io
-      azure_resource_group: rg-personal-finance-prod
-      azure_container_app_name: finance-api
+      azure_resource_group: rg-exemplo-prod
+      azure_container_app_name: minha-app
       allowed_source_ref_regex: "^refs/heads/main$"
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.1.0
+      templates_ref: v1.1.1
     secrets: inherit

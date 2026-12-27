@@ -59,4 +59,4 @@ Veja o exemplo completo em `examples/deploy/cd.yml`:
 - Para **`azure-container-apps`**: configure os secrets OIDC (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`) no GitHub Environment e informe `azure_resource_group` e `azure_container_app_name`.
 
 ## Versionamento confiável
-Sempre referencie uma **tag fixa** (`@v1.1.0`), nunca `@main`, nos repositórios das aplicações.
+Sempre referencie uma **tag fixa** (`@v1.1.1`), nunca `@main`, nos repositórios das aplicações.

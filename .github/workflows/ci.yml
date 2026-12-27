@@ -108,10 +108,10 @@ on:
         type: string
         default: "Joelder-Victor/pipeline-slsa-java-react"
       templates_ref:
-        description: "Tag/ref fixa do repositório de templates (ex.: v1.1.0)"
+        description: "Tag/ref fixa do repositório de templates (ex.: v1.1.1)"
         required: false
         type: string
-        default: "v1.1.0"
+        default: "v1.1.1"
 
     secrets:
       REGISTRY_USERNAME:
@@ -770,8 +770,20 @@ jobs:
         with:
           path: ${{ runner.temp }}/artifacts
 
+      - name: Verificar se há chave pública Cosign configurada
+        if: inputs.signing_mode == 'azureKeyVault'
+        id: cosign_pub
+        env:
+          COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}
+        run: |
+          if [ -n "$COSIGN_PUBLIC_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Login no Azure (para verificar com chave pública do Key Vault)
-        if: inputs.signing_mode == 'azureKeyVault' && secrets.COSIGN_PUBLIC_KEY == ''
+        if: inputs.signing_mode == 'azureKeyVault' && steps.cosign_pub.outputs.present != 'true'
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}

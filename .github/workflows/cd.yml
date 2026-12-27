@@ -66,7 +66,7 @@ on:
         description: "Tag/ref fixa do repositório de templates"
         required: false
         type: string
-        default: "v1.1.0"
+        default: "v1.1.1"
 
     secrets:
       REGISTRY_USERNAME:
