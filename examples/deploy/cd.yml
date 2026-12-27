@@ -1,61 +1,98 @@
-name: CI + CD (SLSA – Render + Azure Container Apps)
+name: CD (SLSA – Render + Azure Container Apps)
 
+# Workflow de CD 100% separado do CI (semelhante a resources.pipelines no Azure DevOps):
+#  - Dispara automaticamente quando o workflow de CI conclui com sucesso em main/develop;
+#  - Permite rollback manual (workflow_dispatch) informando qualquer image_ref já assinada.
 on:
-  push:
+  workflow_run:
+    workflows: ["CI (Java + SLSA)"]   # nome EXATO do campo 'name:' do seu ci.yml
+    types: [completed]
     branches: [main, develop]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: "Rollback/deploy manual: <registry>/<repo>@sha256:..."
+        required: true
+        type: string
 
 permissions:
   contents: read
-  packages: write
+  actions: read
+  packages: read
   id-token: write
 
 jobs:
-  ci:
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/ci.yml@v1.1.1
-    with:
-      language: java                  # ou react-ts
-      language_version: "21"          # ou "24" para react-ts
-      container_build: true
-      container_registry: ghcr.io
-      container_repository: meu-usuario/minha-app
-      signing_mode: keyless
-      templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.1.1
-    secrets: inherit
+  # Lê o digest imutável publicado pelo CI (artefato image/image.json) ou o input manual
+  resolve-image:
+    name: Obter referência imutável da imagem
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      image_ref: ${{ steps.ref.outputs.image_ref }}
+      source_branch: ${{ steps.ref.outputs.source_branch }}
+    steps:
+      - name: Baixar artefato image.json do CI
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
 
-  # Exemplo: ambiente de homologação no Render (pelo digest verificado)
-  deploy-hml-render:
-    needs: [ci]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.1
+      - name: Extrair image_ref e branch de origem
+        id: ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_REF: ${{ inputs.image_ref }}
+          WF_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DISPATCH_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            image_ref="$MANUAL_REF"
+            branch="$DISPATCH_BRANCH"
+          else
+            image_ref="$(jq -r '.ref' "${RUNNER_TEMP}/image/image.json")"
+            branch="$WF_BRANCH"
+          fi
+          [[ "$image_ref" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::image_ref inválido: $image_ref"; exit 1; }
+          echo "image_ref=${image_ref}" >> "$GITHUB_OUTPUT"
+          echo "source_branch=${branch}" >> "$GITHUB_OUTPUT"
+          echo "Imagem selecionada: ${image_ref} (branch: ${branch})"
+
+  # Ambiente DSV no Render (develop ou main)
+  deploy-dsv-render:
+    needs: [resolve-image]
+    if: needs.resolve-image.outputs.source_branch == 'develop' || needs.resolve-image.outputs.source_branch == 'main'
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.0
     with:
-      environment: hml
+      environment: dsv
       deploy_target: render
-      image_ref: ${{ needs.ci.outputs.image_ref }}
+      image_ref: ${{ needs.resolve-image.outputs.image_ref }}
       container_registry: ghcr.io
-      render_service_id: ${{ vars.RENDER_SERVICE_ID_HML }}
+      render_service_id: srv-xxxxxxxxxxxx
       allowed_source_ref_regex: "^refs/heads/(develop|main)$"
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.1.1
+      templates_ref: v1.1.0
     secrets: inherit
 
-  # Exemplo: produção no Azure Container Apps (aprovação no GitHub Environment 'prd')
+  # Ambiente PRD no Azure Container Apps (somente main + aprovação no GitHub Environment 'prd')
   deploy-prd-aca:
-    needs: [ci, deploy-hml-render]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.1
+    needs: [resolve-image, deploy-dsv-render]
+    if: needs.resolve-image.outputs.source_branch == 'main'
+    uses: Joelder-Victor/pipeline-slsa-java-react/.github/workflows/cd.yml@v1.1.0
     with:
       environment: prd
       deploy_target: azure-container-apps
-      image_ref: ${{ needs.ci.outputs.image_ref }}
+      image_ref: ${{ needs.resolve-image.outputs.image_ref }}
       container_registry: ghcr.io
-      azure_resource_group: rg-exemplo-prod
-      azure_container_app_name: minha-app
+      azure_resource_group: rg-personal-finance-prod
+      azure_container_app_name: finance-api
       allowed_source_ref_regex: "^refs/heads/main$"
       signing_mode: keyless
       templates_repository: Joelder-Victor/pipeline-slsa-java-react
-      templates_ref: v1.1.1
+      templates_ref: v1.1.0
     secrets: inherit

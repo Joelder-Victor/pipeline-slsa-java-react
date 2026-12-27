@@ -53,8 +53,10 @@ Copie `examples/java/Dockerfile` para a raiz do seu projeto e `examples/java/ci.
 ### 2. Aplicação React + TypeScript
 Copie `examples/react-ts/Dockerfile` e `examples/react-ts/nginx.conf` para a raiz do seu projeto e `examples/react-ts/ci.yml` para `.github/workflows/ci.yml`.
 
-### 3. Deploy (CD) no Render e/ou Azure Container Apps
-Veja o exemplo completo em `examples/deploy/cd.yml`:
+### 3. Deploy (CD) separado do CI (Render e/ou Azure Container Apps)
+Copie `examples/deploy/cd.yml` para `.github/workflows/cd.yml` no repositório da sua aplicação. Ele é **100% separado do CI**:
+- Dispara automaticamente via `on: workflow_run` assim que o CI termina com sucesso (baixando o `image.json` do CI para obter o `@sha256:...`);
+- Suporta rollback manual via `workflow_dispatch` informando qualquer `image_ref` já assinada;
 - Para **`render`**: configure o secret `RENDER_API_KEY` no GitHub Environment e informe `render_service_id: srv-...`.
 - Para **`azure-container-apps`**: configure os secrets OIDC (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`) no GitHub Environment e informe `azure_resource_group` e `azure_container_app_name`.
 
